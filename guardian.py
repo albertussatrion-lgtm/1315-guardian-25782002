@@ -1,13 +1,7 @@
-"""
-guardian.py - Autonomous Network Guardian
-Part 1 WATCH (Week 14): 4 checks, parallel polling, CSV log.
-Part 2 HEAL  (Week 15): ditambahkan di bagian yang ditandai ">> Part 2".
-
-Semua nilai policy dibaca dari desired_state.yaml, semua perangkat dari inventory.yaml.
-Jalankan:  python3 guardian.py      (hentikan dengan Ctrl+C)
-"""
+"""guardian.py - Autonomous Network Guardian (Part 1 Watch + Part 2 Heal, Verify, Report)."""
 import csv
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -19,19 +13,16 @@ from netmiko import ConnectHandler
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "desired_state.yaml"
 INVENTORY_FILE = BASE_DIR / "inventory.yaml"
-PLAYBOOK = "deploy_golden.yaml"          # dipakai Part 2 (Week 15)
-MAX_WORKERS = 7                          # logbook Q1: ubah sementara ke 1
+PLAYBOOK = "deploy_golden.yaml"
+MAX_WORKERS = 7
+ANSIBLE_TIMEOUT = 300
 
-# grup inventory -> peran perangkat
 ROLE_BY_GROUP = {"routers": "router", "switches": "switch"}
 
 CSV_COLUMNS = ["timestamp", "cycle", "device", "code", "item",
                "expected", "actual", "status", "action"]
 
 
-# ======================================================================
-# Load data
-# ======================================================================
 def load_policy():
     with open(STATE_FILE) as f:
         return yaml.safe_load(f)
@@ -68,9 +59,6 @@ def load_devices():
     return devices
 
 
-# ======================================================================
-# Four checks  ->  dict(code, item, expected, actual, status)
-# ======================================================================
 def result(code, item, expected, actual, ok):
     return {"code": code, "item": item, "expected": expected,
             "actual": actual, "status": "COMPLIANT" if ok else "DRIFT"}
@@ -106,7 +94,7 @@ def check_loopback(brief_out, intf_cfg, policy):
         return result("GS-03", lo["name"], expected, "missing", False)
 
     problems = []
-    if line.group(2).strip() != "up":                 # "administratively down" / "down"
+    if line.group(2).strip() != "up":
         problems.append("shutdown" if "administratively" in line.group(2) else line.group(2))
     ip = re.search(r"^\s*ip address (\S+) (\S+)", intf_cfg, re.M)
     if not ip:
@@ -136,9 +124,6 @@ def check_vlan(vlan_out, policy):
     return result("GS-04", f"VLAN {vl['id']}", vl["name"], actual, ok)
 
 
-# ======================================================================
-# Polling (satu sesi SSH per perangkat, semua paralel)
-# ======================================================================
 def poll_device(dev, policy):
     """Tidak boleh raise: error dikembalikan sebagai UNREACHABLE."""
     try:
@@ -157,7 +142,7 @@ def poll_device(dev, policy):
             else:
                 checks.append(check_vlan(conn.send_command("show vlan brief"), policy))
         return {"device": dev["name"], "checks": checks, "error": None}
-    except Exception as e:                                   # unreachable / timeout / auth
+    except Exception as e:
         return {"device": dev["name"], "checks": [], "error": f"{type(e).__name__}: {e}"}
 
 
@@ -166,9 +151,6 @@ def poll_all(devices, policy):
         return list(pool.map(lambda d: poll_device(d, policy), devices))
 
 
-# ======================================================================
-# Output: terminal + CSV
-# ======================================================================
 def print_results(results):
     for r in results:
         if r["error"]:
@@ -203,9 +185,103 @@ def write_csv(path, timestamp, cycle, results, actions):
                             c["expected"], c["actual"], c["status"], action])
 
 
-# ======================================================================
-# Main loop
-# ======================================================================
+def run_ansible(hosts):
+    cmd = ["ansible-playbook", "-i", INVENTORY_FILE.name, PLAYBOOK, "--limit", ",".join(hosts)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=ANSIBLE_TIMEOUT, cwd=BASE_DIR)
+    except subprocess.TimeoutExpired:
+        return cmd, -1, f"timeout after {ANSIBLE_TIMEOUT}s"
+    except FileNotFoundError as e:
+        return cmd, -1, str(e)
+    if "PLAY RECAP" in p.stdout:
+        recap = "PLAY RECAP" + p.stdout.split("PLAY RECAP")[-1]
+    else:
+        recap = (p.stderr or p.stdout).strip()
+    return cmd, p.returncode, recap.strip()
+
+
+def report_path(xyz):
+    return BASE_DIR / f"incident_report_{xyz}.md"
+
+
+def report(xyz, text):
+    path = report_path(xyz)
+    if not path.exists():
+        path.write_text(f"# Incident Report - GUARDIAN-{xyz}\n\nPT. Nusantara Koneksi - "
+                        f"Autonomous Network Guardian on NAC-{xyz}\n")
+    with open(path, "a") as f:
+        f.write(text)
+
+
+def last_incident_id(xyz):
+    path = report_path(xyz)
+    if not path.exists():
+        return 0
+    ids = re.findall(r"^## Incident #(\d+)", path.read_text(), re.M)
+    return max(map(int, ids), default=0)
+
+
+def heal_cycle(state, results, now, cycle, policy):
+    """Part 2: open incident, heal (max N), escalate, verify. Returns CSV actions."""
+    xyz = policy["npm_xyz"]
+    max_attempts = policy["guardian"]["max_heal_attempts"]
+    actions = {}
+    drift = [(r["device"], c) for r in results if not r["error"]
+             for c in r["checks"] if c["status"] == "DRIFT"]
+    unreachable = [r["device"] for r in results if r["error"]]
+    inc = state.get("incident")
+
+    if drift:
+        hosts = sorted({dev for dev, _ in drift})
+        if inc is None:
+            state["last_id"] += 1
+            inc = state["incident"] = {"id": state["last_id"], "start": now, "attempts": 0,
+                                       "escalated": False, "keys": set()}
+            rows = "".join(f"| {d} | {c['code']} | {c['item']} | {c['expected']} | {c['actual']} |\n"
+                           for d, c in drift)
+            report(xyz, f"\n## Incident #{inc['id']} - detected {now:%Y-%m-%d %H:%M:%S} (cycle {cycle})\n\n"
+                        f"| Device | Code | Item | Expected | Actual |\n|---|---|---|---|---|\n{rows}")
+        inc["keys"].update((d, c["code"]) for d, c in drift)
+
+        if inc["attempts"] < max_attempts:
+            inc["attempts"] += 1
+            print(f"  [AUTO-HEAL] attempt {inc['attempts']}/{max_attempts}: {PLAYBOOK} --limit {','.join(hosts)}")
+            cmd, rc, recap = run_ansible(hosts)
+            for line in recap.splitlines():
+                print(f"    {line}")
+            print(f"    exit code {rc}")
+            report(xyz, f"\n### Remediation attempt {inc['attempts']} ({datetime.now():%H:%M:%S})\n\n"
+                        f"`{' '.join(cmd)}` -> exit {rc}\n\n```\n{recap}\n```\n")
+            action = "TRIGGER_ANSIBLE"
+        else:
+            print(f"  [ESCALATE] auto-heal limit reached ({max_attempts} attempts), waiting for a human")
+            if not inc["escalated"]:
+                inc["escalated"] = True
+                report(xyz, f"\n### Escalation ({now:%Y-%m-%d %H:%M:%S})\n\n"
+                            f"Still drifting after {max_attempts} remediation attempts on "
+                            f"{', '.join(hosts)}. Auto-heal stopped, waiting for a human.\n")
+            action = "ESCALATE_HUMAN"
+        for d, c in drift:
+            actions[(d, c["code"])] = action
+
+    elif inc is not None:
+        if unreachable:
+            print(f"  [WAIT] incident #{inc['id']} stays open: {', '.join(unreachable)} unreachable")
+        else:
+            ttr = int((now - inc["start"]).total_seconds())
+            print(f"  [RECOVERED] incident #{inc['id']} closed, time to recover {ttr}s")
+            report(xyz, f"\n### Verified recovered ({now:%H:%M:%S}, cycle {cycle})\n\n"
+                        f"Time to recover: {ttr} s after {inc['attempts']} attempt(s).\n")
+            for key in inc["keys"]:
+                actions[key] = "VERIFIED_RECOVERED"
+            state["incident"] = None
+
+    if unreachable:
+        print(f"  [INFO] {', '.join(unreachable)} unreachable: logged, never healed")
+    return actions
+
+
 def main():
     policy = load_policy()
     devices = load_devices()
@@ -217,12 +293,14 @@ def main():
     names = ", ".join(d["name"] for d in devices)
     print(f"[GUARDIAN-{xyz}] monitoring {names} every {interval}s")
 
+    state = {"incident": None, "last_id": last_incident_id(xyz)}
     cycle = 0
     try:
         while True:
             cycle += 1
             start = time.time()
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now = datetime.now()
+            timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
             print(f"[{timestamp}] === cycle {cycle} ===")
 
             results = poll_all(devices, policy)
@@ -230,9 +308,7 @@ def main():
             print_results(results)
             print(f"  polled {len(devices)} devices in {elapsed:.1f}s")
 
-            # >> Part 2 HEAL goes here (Week 15):
-            #    open incident, run PLAYBOOK --limit <drifted>, escalate, verify.
-            actions = {}          # Week 14: belum ada aksi, semua NONE
+            actions = heal_cycle(state, results, now, cycle, policy)
 
             write_csv(csv_path, timestamp, cycle, results, actions)
             time.sleep(interval)
